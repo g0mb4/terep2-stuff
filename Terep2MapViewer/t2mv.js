@@ -341,11 +341,11 @@ async function loadMap(mapName, creator, date, mapFile, colFile, maptexFile) {
         });
 
         const backMaterial = new THREE.MeshBasicMaterial({
-            color: 0xF0F0F0,
+            color: 0x5A5A5A,
             side: THREE.BackSide
         });
 
-        const mesh = new THREE.Mesh(geometry, [frontMaterialCol, backMaterial]);
+        const mesh = new THREE.Mesh(geometry, [frontMaterialMaptex, backMaterial]);
         mesh.rotation.x = -Math.PI / 2;
         scene.add(mesh);
 
@@ -360,9 +360,9 @@ async function loadMap(mapName, creator, date, mapFile, colFile, maptexFile) {
         });
 
         if (creator) {
-            statusEl.innerHTML = `<strong>${mapName}</strong> by <strong>${creator}</strong><br>`;
+            statusEl.innerHTML = `<strong>${mapName}</strong><br>by <strong>${creator}</strong><br>`;
         } else {
-            statusEl.innerHTML = `<strong>${mapName}</strong> by an unknown creator<br>`;
+            statusEl.innerHTML = `<strong>${mapName}</strong><br>by an unknown creator<br>`;
         }
 
         if (date) {

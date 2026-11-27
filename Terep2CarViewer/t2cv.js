@@ -23,12 +23,11 @@ const SKIN_HEIGHT = 200;
 const MODEL_SCALE = 256.0;
 const PHYS_LINK_SCALE = 16384.0;
 
-let points1 = [];
-let points2 = [];
-let points3 = [];
+let model_points = [];
+let model_links = [];
+let model_render_cmds = [];
 
 let carBody = null;
-let wheelTextures = null;
 let bodyTexture = null;
 let activeWheelMeshes = [];
 
@@ -47,62 +46,6 @@ const SEGMENT = {
     SUSP_REAR: 4 | 6,
     SUSP_FRONT: 10 | 12
 };
-
-function cloneAndFlipX(texture) {
-    const flipped = texture.clone();
-    flipped.wrapS = THREE.RepeatWrapping;
-    flipped.repeat.x = -1;
-    flipped.offset.x = 1;
-    flipped.needsUpdate = true;
-    return flipped;
-}
-
-/*
-function cloneAndFlipY(texture) {
-    const flipped = texture.clone();
-    flipped.wrapT = THREE.RepeatWrapping;
-    flipped.repeat.y = -1;
-    flipped.offset.y = 1;
-    flipped.needsUpdate = true;
-    return flipped;
-}
-*/
-
-function getSubTexture(sourceTexture, x1, y1, x2, y2, widthPad = 0, heightPad = 0) {
-    const sourceCanvas = sourceTexture.image;
-    const cropWidth = x2 - x1 + 1;
-    const cropHeight = y2 - y1 + 1;
-
-    const targetWidth = Math.max(cropWidth, widthPad);
-    const targetHeight = Math.max(cropHeight, heightPad);
-
-    const offsetX = Math.floor((targetWidth - cropWidth) / 2);
-    const offsetY = Math.floor((targetHeight - cropHeight) / 2);
-
-    const canvas = document.createElement('canvas');
-    canvas.width = targetWidth;
-    canvas.height = targetHeight;
-
-    const ctx = canvas.getContext('2d');
-    ctx.imageSmoothingEnabled = false;
-
-    ctx.drawImage(
-        sourceCanvas,
-        x1, y1, cropWidth, cropHeight,
-        offsetX, offsetY, cropWidth, cropHeight
-    );
-
-    const subTexture = new THREE.CanvasTexture(canvas);
-    subTexture.colorSpace = sourceTexture.colorSpace;
-    subTexture.magFilter = THREE.NearestFilter;
-    subTexture.minFilter = THREE.NearestFilter;
-    subTexture.wrapS = THREE.ClampToEdgeWrapping;
-    subTexture.wrapT = THREE.ClampToEdgeWrapping;
-
-    subTexture.needsUpdate = true;
-
-    return subTexture;
-}
 
 function decodePCX(arrayBuffer, requestedWidth, requestedHeight) {
     const bytes = new Uint8Array(arrayBuffer);
@@ -281,30 +224,30 @@ function getVec4FromPalette(colorIdx) {
     return new THREE.Vector4(R, G, B, A);
 }
 
-// based on: https://github.com/Zi9/Deformerz/blob/master/docs/TEREP2_DAT_Format.md
+// based on: https://github.com/Zi9/Deformerz/blob/master/docs/TEREP2_DAT_car_model_format.md
 function parseDat(arrayBuffer) {
     const view = new DataView(arrayBuffer);
     let offset = 0;
-    points1 = [];
-    points2 = [];
-    points3 = [];
+    model_points = [];
+    model_links = [];
+    model_render_cmds = [];
 
     const header = {
         chunk1_start: view.getUint16(offset, true),
         chunk2_start: view.getUint16(offset + 2, true),
         chunk3_start: view.getUint16(offset + 4, true),
         unknown1: view.getUint16(offset + 6, true),
-        unknown2: view.getUint16(offset + 8, true)
+        engine_type: view.getUint16(offset + 8, true)
     };
     offset += 10;
 
     let p1Offset = header.chunk1_start;
-    const num_points1 = view.getUint16(p1Offset, true);
+    const num_model_points = view.getUint16(p1Offset, true);
     p1Offset += 2;
 
     const POINT1_SIZE = 28;
 
-    for (let i = 0; i < num_points1; i++) {
+    for (let i = 0; i < num_model_points; i++) {
         const x = view.getInt16(p1Offset + 2, true) / MODEL_SCALE;
         const z = view.getInt16(p1Offset + 6, true) / MODEL_SCALE;
         const y = view.getInt16(p1Offset + 10, true) / MODEL_SCALE;
@@ -316,18 +259,18 @@ function parseDat(arrayBuffer) {
             type: view.getUint16(p1Offset + 26, true)
         };
 
-        points1.push(p1);
+        model_points.push(p1);
         p1Offset += POINT1_SIZE;
     }
 
     let p2Offset = header.chunk2_start;
-    const num_points2 = view.getUint16(p2Offset, true);
+    const num_model_links = view.getUint16(p2Offset, true);
     p2Offset += 2;
 
     const POINT2_SIZE = 14;
 
-    for (let i = 0; i < num_points2; i++) {
-        points2.push({
+    for (let i = 0; i < num_model_links; i++) {
+        model_links.push({
             pointA: view.getUint16(p2Offset, true),
             pointB: view.getUint16(p2Offset + 2, true),
             lenght1: view.getUint16(p2Offset + 4, true) / PHYS_LINK_SCALE,
@@ -391,24 +334,36 @@ function parseDat(arrayBuffer) {
             dataPoint.data = { count, polygons };
         } else if (type === 10) {
             const wheelIndex = view.getUint16(p3Offset, true) / 2;
-            const unknown1 = view.getUint16(p3Offset+2, true);
-            const unknown2 = view.getUint16(p3Offset+4, true);
+            p3Offset += 2;
+            const unknown1 = view.getUint16(p3Offset, true);
+            p3Offset += 2;
+            const unknown2 = view.getUint16(p3Offset, true);
+            p3Offset += 2;
 
-            p3Offset += 3 * 2;
-            dataPoint.data = {wheelIndex, unknown1, unknown2};
-        } else if (type === 69 || type === 246) {
-            const data = [];
-            for (let j = 0; j < 19; j++) {
-                data.push(view.getUint8(p3Offset));
-                p3Offset += 1;
+            let weel_sprites = [];
+            for (let j = 0; j < 9; ++j) {
+                let sprite_height = view.getUint16(p3Offset, true);
+                p3Offset += 2;
+                let sprite_width = view.getUint16(p3Offset, true);
+                p3Offset += 2;
+                let sprite_uv = [];
+                for (let k = 0; k < 4; ++k) {
+                    const vScale = 256/200;
+                    let u = view.getUint16(p3Offset, true) / 65535.0;
+                    p3Offset += 2;
+                    let v = view.getUint16(p3Offset, true)*vScale / 65535.0;
+                    p3Offset += 2;
+                    sprite_uv.push({u, v});
+                }
+                weel_sprites.push({sprite_height, sprite_width, sprite_uv});
             }
-            dataPoint.data = data;
+            dataPoint.data = {wheelIndex, unknown1, unknown2, weel_sprites};
         } else {
             console.warn(`Unknown DataPoint3 type: ${type}`);
             break;
         }
 
-        points3.push(dataPoint);
+        model_render_cmds.push(dataPoint);
     }
 }
 
@@ -456,10 +411,8 @@ export function createCarMesh() {
     const wheelStyle = document.querySelector('input[name="wheel-style"]:checked')?.value;
     const vertexStyle = document.querySelector('input[name="vertex-style"]:checked')?.value;
 
-    const wheels = [];
-
     let vertexID = -1;
-    points1.forEach((pt) => {
+    model_points.forEach((pt) => {
         const p = pt.p;
         vertexID += 1;
 
@@ -501,23 +454,12 @@ export function createCarMesh() {
             if (pt.size <= 0) return
 
             const norm = new THREE.Vector3(p.x < 0 ? -1 : 1, 0, 0);
-
             if (cbShowWheelNorm.checked) {
                 const lineGeo = new THREE.BufferGeometry().setFromPoints([
                     p.clone(),
                     p.clone().add(norm.clone().multiplyScalar(0.5))
                 ]);
                 carBody.add(new THREE.Line(lineGeo, new THREE.LineBasicMaterial({ color: 0xFF0000 })));
-            }
-
-            if (wheelStyle == "textured") {
-                const wheel = {
-                    pos: p,
-                    diam: pt.size*2,
-                    norm: norm,
-                };
-
-                wheels.push(wheel);
             }
 
             if (wheelStyle == "simple") {
@@ -555,9 +497,9 @@ export function createCarMesh() {
     });
 
     let segmentID = -1;
-    points2.forEach((seg) => {
-        const pA = points1[seg.pointA].p;
-        const pB = points1[seg.pointB].p;
+    model_links.forEach((seg) => {
+        const pA = model_points[seg.pointA].p;
+        const pB = model_points[seg.pointB].p;
         segmentID += 1;
 
         let color = 0xffffff;
@@ -585,7 +527,7 @@ export function createCarMesh() {
             }
         }
 
-        if (points1[seg.pointA].type == POINT.CAMERA || points1[seg.pointA].type == POINT.CAMERA) {
+        if (model_points[seg.pointA].type == POINT.CAMERA || model_points[seg.pointA].type == POINT.CAMERA) {
             if (cbShowCam.checked) {
                 color = 0x00ff00;
             } else {
@@ -639,29 +581,29 @@ export function createCarMesh() {
     });
 
     if (cbShowBodyCol.checked) {
-        for(let i = 0; i < points3.length; ++i) {
-            if (points3[i].type != 4) {
+        for(let i = 0; i < model_render_cmds.length; ++i) {
+            if (model_render_cmds[i].type != 4) {
                 continue;
             }
 
-            const polygons = points3[i].data.polygons;
+            const polygons = model_render_cmds[i].data.polygons;
 
             if (polygons.length < 3 || polygons.length > 5) {
                 continue;
             }
 
-            if (points3[i].data.color1 == 0 || points3[i].data.color2 == 0) {
+            if (model_render_cmds[i].data.color1 == 0 || model_render_cmds[i].data.color2 == 0) {
                 continue;
             }
 
-            const color1 = getVec4FromPalette(points3[i].data.color1);
-            const color2 = getVec4FromPalette(points3[i].data.color2);
+            const color1 = getVec4FromPalette(model_render_cmds[i].data.color1);
+            const color2 = getVec4FromPalette(model_render_cmds[i].data.color2);
 
             let geometry = null;
             if (polygons.length == 3) {
-                const v0 = points1[polygons[0]].p;
-                const v1 = points1[polygons[1]].p;
-                const v2 = points1[polygons[2]].p;
+                const v0 = model_points[polygons[0]].p;
+                const v1 = model_points[polygons[1]].p;
+                const v2 = model_points[polygons[2]].p;
 
                 const vertices = new Float32Array([
                     v2.x , v2.y, v2.z,
@@ -675,10 +617,10 @@ export function createCarMesh() {
             }
 
             if (polygons.length == 4) {
-                const v0 = points1[polygons[0]].p;
-                const v1 = points1[polygons[1]].p;
-                const v2 = points1[polygons[2]].p;
-                const v3 = points1[polygons[3]].p;
+                const v0 = model_points[polygons[0]].p;
+                const v1 = model_points[polygons[1]].p;
+                const v2 = model_points[polygons[2]].p;
+                const v3 = model_points[polygons[3]].p;
 
                 const vertices = new Float32Array([
                     v2.x , v2.y, v2.z,
@@ -696,11 +638,11 @@ export function createCarMesh() {
             }
 
             if (polygons.length == 5) {
-                const v0 = points1[polygons[0]].p;
-                const v1 = points1[polygons[1]].p;
-                const v2 = points1[polygons[2]].p;
-                const v3 = points1[polygons[3]].p;
-                const v4 = points1[polygons[4]].p;
+                const v0 = model_points[polygons[0]].p;
+                const v1 = model_points[polygons[1]].p;
+                const v2 = model_points[polygons[2]].p;
+                const v3 = model_points[polygons[3]].p;
+                const v4 = model_points[polygons[4]].p;
 
                 const vertices = new Float32Array([
                     v2.x , v2.y, v2.z,
@@ -733,23 +675,22 @@ export function createCarMesh() {
         }
     }
 
-    // TODO: vertex indices are hard coded, not from the .DAT file
     if (cbShowBodyTex.checked) {
-        for(let i = 0; i < points3.length; ++i) {
-            if (points3[i].type != 8) {
+        for(let i = 0; i < model_render_cmds.length; ++i) {
+            if (model_render_cmds[i].type != 8) {
                 continue;
             }
 
-            const polygons = points3[i].data.polygons;
+            const polygons = model_render_cmds[i].data.polygons;
 
             if (polygons.length < 3 || polygons.length > 5) {
                 continue;
             }
 
             if (polygons.length == 3) {
-                const v0 = points1[polygons[0].vertex_id].p;
-                const v1 = points1[polygons[1].vertex_id].p;
-                const v2 = points1[polygons[2].vertex_id].p;
+                const v0 = model_points[polygons[0].vertex_id].p;
+                const v1 = model_points[polygons[1].vertex_id].p;
+                const v2 = model_points[polygons[2].vertex_id].p;
 
                 const vertices = new Float32Array([
                     v2.x , v2.y, v2.z,
@@ -772,10 +713,10 @@ export function createCarMesh() {
             }
 
             if (polygons.length == 4) {
-                const v0 = points1[polygons[0].vertex_id].p;
-                const v1 = points1[polygons[1].vertex_id].p;
-                const v2 = points1[polygons[2].vertex_id].p;
-                const v3 = points1[polygons[3].vertex_id].p;
+                const v0 = model_points[polygons[0].vertex_id].p;
+                const v1 = model_points[polygons[1].vertex_id].p;
+                const v2 = model_points[polygons[2].vertex_id].p;
+                const v3 = model_points[polygons[3].vertex_id].p;
 
                 const vertices = new Float32Array([
                     v2.x , v2.y, v2.z,
@@ -807,11 +748,11 @@ export function createCarMesh() {
             }
 
             if (polygons.length == 5) {
-                const v0 = points1[polygons[0].vertex_id].p;
-                const v1 = points1[polygons[1].vertex_id].p;
-                const v2 = points1[polygons[2].vertex_id].p;
-                const v3 = points1[polygons[3].vertex_id].p;
-                const v4 = points1[polygons[4].vertex_id].p;
+                const v0 = model_points[polygons[0].vertex_id].p;
+                const v1 = model_points[polygons[1].vertex_id].p;
+                const v2 = model_points[polygons[2].vertex_id].p;
+                const v3 = model_points[polygons[3].vertex_id].p;
+                const v4 = model_points[polygons[4].vertex_id].p;
 
                 const vertices = new Float32Array([
                     v2.x , v2.y, v2.z,
@@ -852,63 +793,24 @@ export function createCarMesh() {
             }
         }
     }
+    
+    if (wheelStyle == "textured") {
+        for(let i = 0; i < model_render_cmds.length; ++i) {
+            if (model_render_cmds[i].type != 10) {
+                continue;
+            }
 
+            const wheel = model_render_cmds[i].data;
+            console.log(wheel);
 
-    return { carBody, wheels };
-}
+            const v0 = model_points[wheel.wheelIndex].p;
+            const sprite = wheel.weel_sprites[0];
+            
+            // TODO: do something here
+        }
+    }
 
-function createWheelPlates(wheels, wheelTextures){
-    activeWheelMeshes = [];
-    const wheelGroup = new THREE.Group();
-
-    const frontAngles = [
-        wheelTextures.front1,
-        cloneAndFlipX(wheelTextures.front2),
-        cloneAndFlipX(wheelTextures.front3),
-        cloneAndFlipX(wheelTextures.front4),
-        wheelTextures.front5,
-        wheelTextures.front4,
-        wheelTextures.front3,
-        wheelTextures.front2,
-        wheelTextures.front1
-    ];
-
-    const backAngles = [
-        wheelTextures.back1,
-        cloneAndFlipX(wheelTextures.back2),
-        cloneAndFlipX(wheelTextures.back3),
-        cloneAndFlipX(wheelTextures.back4),
-        wheelTextures.front5,
-        wheelTextures.back4,
-        wheelTextures.back3,
-        wheelTextures.back2,
-        wheelTextures.back1
-    ];
-
-    wheels.forEach((wheel) => {
-        const wheelGeo = new THREE.PlaneGeometry(wheel.diam, wheel.diam);
-
-        const wheelMat = new THREE.MeshBasicMaterial({
-            map: wheelTextures.front1,
-            transparent: true,
-            side: THREE.DoubleSide,
-            alphaTest: 0.5
-        });
-
-        const wheelMesh = new THREE.Mesh(wheelGeo, wheelMat);
-        wheelMesh.position.copy(wheel.pos);
-        wheelMesh.userData = {
-            norm: wheel.norm.clone(),
-            diam: wheel.diam,
-            frontAngles,
-            backAngles,
-        };
-
-        wheelGroup.add(wheelMesh);
-        activeWheelMeshes.push(wheelMesh);
-    });
-
-    return wheelGroup;
+    return carBody;
 }
 
 const container = document.getElementById('canvas-container');
@@ -932,11 +834,8 @@ controls.panSpeed = 8;
 function addScene() {
     scene.clear();
 
-    const { carBody, wheels } = createCarMesh();
+    const carBody = createCarMesh();
     scene.add(carBody);
-
-    const wheelPlanes = createWheelPlates(wheels, wheelTextures);
-    scene.add(wheelPlanes);
 
     if (cbShowAxis.checked) {
         const axesHelper = new THREE.AxesHelper( 1 );
@@ -966,17 +865,6 @@ async function loadCar(datFile, pcxFile, palFile) {
         loadGlobalPalette(palBuffer);
 
         bodyTexture = parsePCXTexture(pcxBuffer);
-        wheelTextures = {
-            front1 : getSubTexture(bodyTexture, 118, 2, 148, 32, 31, 31),
-            front2 : getSubTexture(bodyTexture, 150, 2, 178, 32, 31, 31),
-            front3 : getSubTexture(bodyTexture, 180, 2, 205, 32, 31, 31),
-            front4 : getSubTexture(bodyTexture, 207, 2, 225, 32, 31, 31),
-            front5 : getSubTexture(bodyTexture, 227, 2, 238, 32, 31, 31),
-            back1 : getSubTexture(bodyTexture, 118, 34, 147, 63, 31, 31),
-            back2 : getSubTexture(bodyTexture, 149, 34, 177, 63, 31, 31),
-            back3 : getSubTexture(bodyTexture, 179, 34, 204, 63, 31, 31),
-            back4 : getSubTexture(bodyTexture, 206, 34, 225, 63, 31, 31),
-        }
 
         parseDat(datBuffer);
         addScene();

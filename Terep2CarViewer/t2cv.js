@@ -22,6 +22,7 @@ const SKIN_WIDTH = 256;
 const SKIN_HEIGHT = 200;
 const MODEL_SCALE = 256.0;
 const PHYS_LINK_SCALE = 16384.0;
+const UINT16_MAX = 0xFFFF;
 
 let model_points = [];
 let model_links = [];
@@ -335,16 +336,16 @@ function parseDat(arrayBuffer) {
         } else if (type === 10) {
             const wheelIndex = view.getUint16(p3Offset, true) / 2;
             p3Offset += 2;
-            const unknown1 = view.getUint16(p3Offset, true);
+            const axlePoint = view.getUint16(p3Offset, true);
             p3Offset += 2;
             const unknown2 = view.getUint16(p3Offset, true);
             p3Offset += 2;
 
-            let weel_sprites = [];
+            let wheelSprites = [];
             for (let j = 0; j < 9; ++j) {
-                let sprite_height = view.getUint16(p3Offset, true);
+                let sprite_height = view.getInt16(p3Offset, true);
                 p3Offset += 2;
-                let sprite_width = view.getUint16(p3Offset, true);
+                let sprite_width = view.getInt16(p3Offset, true);
                 p3Offset += 2;
                 let sprite_uv = [];
                 for (let k = 0; k < 4; ++k) {
@@ -355,9 +356,9 @@ function parseDat(arrayBuffer) {
                     p3Offset += 2;
                     sprite_uv.push({u, v});
                 }
-                weel_sprites.push({sprite_height, sprite_width, sprite_uv});
+                wheelSprites.push({sprite_height, sprite_width, sprite_uv});
             }
-            dataPoint.data = {wheelIndex, unknown1, unknown2, weel_sprites};
+            dataPoint.data = {wheelIndex, axlePoint, unknown2, wheelSprites};
         } else {
             console.warn(`Unknown DataPoint3 type: ${type}`);
             break;
@@ -403,10 +404,70 @@ function createTexturedSurface(vertices, uvs, indices, texture) {
     return mesh;
 }
 
+function getWheelAxleEnd(wheel) {
+    const pointCount = model_points.length;
+    if (wheel.axlePoint < pointCount * 2) {
+        const axleEnd = model_points[wheel.axlePoint >> 1]?.p;
+        if (axleEnd) {
+            return axleEnd.clone();
+        }
+    } else if (wheel.axlePoint === pointCount * 2 && model_points.length > 1) {
+        return model_points[1].p.clone();
+    } else if (wheel.axlePoint === pointCount * 2 + 1 && model_points.length > 1) {
+        return model_points[0].p.clone();
+    }
+
+    const center = model_points[wheel.wheelIndex].p;
+    return center.clone().add(new THREE.Vector3(center.x < 0 ? -1 : 1, 0, 0));
+}
+
+function createWheelMesh(wheel) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(12), 3));
+    geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(8), 2));
+    geometry.setIndex([0, 1, 2, 0, 2, 3]);
+    geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(), Math.max(...wheel.wheelSprites.map(
+        (sprite) => Math.hypot(sprite.sprite_height, sprite.sprite_width) / UINT16_MAX
+    )));
+
+    const material = new THREE.MeshBasicMaterial({
+        map: bodyTexture,
+        transparent: true,
+        alphaTest: 0.01,
+        side: THREE.DoubleSide
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.frustumCulled = false;
+    mesh.position.copy(model_points[wheel.wheelIndex].p);
+    mesh.userData.wheel = wheel;
+    mesh.userData.axleEnd = getWheelAxleEnd(wheel);
+    mesh.userData.viewIndex = -1;
+    setWheelView(mesh, 4);
+    return mesh;
+}
+
+function setWheelView(mesh, viewIndex) {
+    const sprite = mesh.userData.wheel.wheelSprites[viewIndex];
+    const halfHeight = sprite.sprite_height / UINT16_MAX;
+    const halfWidth = sprite.sprite_width / UINT16_MAX;
+    const positions = mesh.geometry.attributes.position;
+    positions.setXYZ(0, -halfWidth, -halfHeight, 0);
+    positions.setXYZ(1, halfWidth, -halfHeight, 0);
+    positions.setXYZ(2, halfWidth, halfHeight, 0);
+    positions.setXYZ(3, -halfWidth, halfHeight, 0);
+    positions.needsUpdate = true;
+
+    const uvs = mesh.geometry.attributes.uv;
+    sprite.sprite_uv.forEach((uv, i) => uvs.setXY(i, uv.u, uv.v));
+    uvs.needsUpdate = true;
+    mesh.userData.viewIndex = viewIndex;
+}
+
 // source:
 // https://github.com/Zi9/Deformers/blob/master/src/Engine/Rendering/DFCarRenderer.c
 export function createCarMesh() {
     carBody = new THREE.Group();
+    activeWheelMeshes = [];
     const cubeGeo = new THREE.BoxGeometry(0.05, 0.05, 0.05);
     const wheelStyle = document.querySelector('input[name="wheel-style"]:checked')?.value;
     const vertexStyle = document.querySelector('input[name="vertex-style"]:checked')?.value;
@@ -795,18 +856,19 @@ export function createCarMesh() {
     }
     
     if (wheelStyle == "textured") {
-        for(let i = 0; i < model_render_cmds.length; ++i) {
-            if (model_render_cmds[i].type != 10) {
+        for (const command of model_render_cmds) {
+            if (command.type !== 10) {
                 continue;
             }
 
-            const wheel = model_render_cmds[i].data;
-            console.log(wheel);
-
-            const v0 = model_points[wheel.wheelIndex].p;
-            const sprite = wheel.weel_sprites[0];
-            
-            // TODO: do something here
+            const wheel = command.data;
+            if (!model_points[wheel.wheelIndex]) {
+                console.warn(`Wheel references missing model point ${wheel.wheelIndex}`);
+                continue;
+            }
+            const mesh = createWheelMesh(wheel);
+            activeWheelMeshes.push(mesh);
+            carBody.add(mesh);
         }
     }
 
@@ -890,77 +952,91 @@ window.addEventListener('resize', () => {
     renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
-const parentWorldQuat  = new THREE.Quaternion();
-const parentInvQuat    = new THREE.Quaternion();
-const wheelWorldQuat   = new THREE.Quaternion();
-const wheelWorldPos    = new THREE.Vector3();
-const camPos           = new THREE.Vector3();
+const camPos = new THREE.Vector3();
+const camDir = new THREE.Vector3();
+const wheelAxle = new THREE.Vector3();
+const axleStartWorld = new THREE.Vector3();
+const axleEndWorld = new THREE.Vector3();
+const axleStartNdc = new THREE.Vector3();
+const axleEndNdc = new THREE.Vector3();
+const cameraWorldQuat = new THREE.Quaternion();
+const parentWorldQuat = new THREE.Quaternion();
+const parentInvQuat = new THREE.Quaternion();
+const cameraLocalQuat = new THREE.Quaternion();
+const cameraRight = new THREE.Vector3(1, 0, 0);
+const cameraUp = new THREE.Vector3();
+const xAxis = new THREE.Vector3();
+const yAxis = new THREE.Vector3();
+const zAxis = new THREE.Vector3();
+const basis = new THREE.Matrix4();
+const wheelQuat = new THREE.Quaternion();
 
-const carUpWorld       = new THREE.Vector3();
-const axle             = new THREE.Vector3();
-const wheelUp          = new THREE.Vector3();
-const wheelForward     = new THREE.Vector3();
-const camDir           = new THREE.Vector3();
-const xAxis            = new THREE.Vector3();
-const yAxis            = new THREE.Vector3();
-const zAxis            = new THREE.Vector3();
-
-const basis            = new THREE.Matrix4();
-
-const CAR_UP_LOCAL     = new THREE.Vector3(0, 0, 1);
-
-// TODO: fix this
 function drawWheelTextures() {
-    if (activeWheelMeshes.length > 0) {
-        camera.getWorldPosition(camPos);
-        const parentGroup = activeWheelMeshes[0].parent;
-
-        if (parentGroup) {
-            parentGroup.getWorldQuaternion(parentWorldQuat);
-            parentInvQuat.copy(parentWorldQuat).invert();
-
-            carUpWorld.copy(CAR_UP_LOCAL).applyQuaternion(parentWorldQuat).normalize();
-
-            activeWheelMeshes.forEach((mesh) => {
-                mesh.getWorldPosition(wheelWorldPos);
-                camDir.subVectors(camPos, wheelWorldPos).normalize();
-
-                axle.copy(mesh.userData.norm).applyQuaternion(parentWorldQuat).normalize();
-                wheelUp.copy(carUpWorld);
-                wheelForward.crossVectors(axle, wheelUp).normalize();
-
-                const axleComp = camDir.dot(axle);        // > 0 = front side
-                const fwdComp  = camDir.dot(wheelForward);// sign = horizontal mirror
-
-                let angle = Math.atan2(Math.abs(fwdComp), Math.abs(axleComp));
-                let index = Math.round((angle / (Math.PI / 2)) * 4);
-
-                if (fwdComp < 0 && index > 0 && index < 4) {
-                    index = 8 - index;
-                }
-
-                const useBack = axleComp < 0;
-                const list = useBack ? mesh.userData.backAngles : mesh.userData.frontAngles;
-                const targetTexture = list[index];
-                if (mesh.material.map !== targetTexture) {
-                    mesh.material.map = targetTexture;
-                    mesh.material.needsUpdate = true;
-                }
-
-                zAxis.copy(camDir).normalize();
-                yAxis.copy(wheelUp).addScaledVector(zAxis, -wheelUp.dot(zAxis));
-                if (yAxis.lengthSq() < 1e-8) {
-                    yAxis.copy(wheelForward).addScaledVector(zAxis, -wheelForward.dot(zAxis));
-                }
-                yAxis.normalize();
-                xAxis.crossVectors(yAxis, zAxis).normalize();
-
-                basis.makeBasis(xAxis, yAxis, zAxis);
-                wheelWorldQuat.setFromRotationMatrix(basis);
-                mesh.quaternion.copy(parentInvQuat).multiply(wheelWorldQuat);
-            });
-        }
+    if (activeWheelMeshes.length === 0) {
+        return;
     }
+
+    camera.getWorldPosition(camPos);
+    const parentGroup = activeWheelMeshes[0].parent;
+    if (!parentGroup) {
+        return;
+    }
+
+    parentGroup.updateWorldMatrix(true, false);
+    parentGroup.worldToLocal(camPos);
+    camera.updateMatrixWorld();
+    camera.getWorldQuaternion(cameraWorldQuat);
+    parentGroup.getWorldQuaternion(parentWorldQuat);
+    parentInvQuat.copy(parentWorldQuat).invert();
+    cameraLocalQuat.copy(parentInvQuat).multiply(cameraWorldQuat);
+
+    activeWheelMeshes.forEach((mesh) => {
+        camDir.subVectors(camPos, mesh.position);
+        if (camDir.lengthSq() < 1e-8) {
+            return;
+        }
+        camDir.normalize();
+
+        wheelAxle.subVectors(mesh.userData.axleEnd, mesh.position);
+        if (wheelAxle.lengthSq() < 1e-8) {
+            return;
+        }
+        wheelAxle.normalize();
+
+        // The source renderer's sight vector points from the camera to the wheel.
+        const cosine = THREE.MathUtils.clamp(-camDir.dot(wheelAxle), -1, 1);
+        const viewIndex = Math.round(Math.acos(cosine) / (Math.PI / 8));
+        if (mesh.userData.viewIndex !== viewIndex) {
+            setWheelView(mesh, viewIndex);
+        }
+
+        parentGroup.localToWorld(axleStartWorld.copy(mesh.position));
+        parentGroup.localToWorld(axleEndWorld.copy(mesh.userData.axleEnd));
+        axleStartNdc.copy(axleStartWorld).project(camera);
+        axleEndNdc.copy(axleEndWorld).project(camera);
+        const dx = axleEndNdc.x - axleStartNdc.x;
+        // NDC y is up; the source renderer measures screen y down.
+        const dy = axleStartNdc.y - axleEndNdc.y;
+        const angle = Math.atan2(dx, dy);
+
+        cameraRight.set(1, 0, 0).applyQuaternion(cameraLocalQuat);
+        cameraRight.addScaledVector(camDir, -cameraRight.dot(camDir)).normalize();
+        if (cameraRight.lengthSq() < 1e-8) {
+            cameraUp.set(0, 1, 0).applyQuaternion(cameraLocalQuat);
+            cameraRight.crossVectors(cameraUp, camDir).normalize();
+        }
+        cameraUp.crossVectors(camDir, cameraRight).normalize();
+
+        xAxis.copy(cameraRight).multiplyScalar(Math.sin(angle))
+            .addScaledVector(cameraUp, -Math.cos(angle)).normalize();
+        yAxis.copy(cameraRight).multiplyScalar(Math.cos(angle))
+            .addScaledVector(cameraUp, Math.sin(angle)).normalize();
+        zAxis.crossVectors(xAxis, yAxis).normalize();
+
+        basis.makeBasis(xAxis, yAxis, zAxis);
+        wheelQuat.setFromRotationMatrix(basis);
+        mesh.quaternion.copy(wheelQuat);
+    });
 }
 
 function animate() {

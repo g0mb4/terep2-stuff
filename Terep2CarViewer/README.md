@@ -3,8 +3,9 @@
 Utility that can visualize Terep2 cars in a browser.
 It is planned to be used on https://terep2.wiki.gg/wiki/Index_of_car_skins and https://terep2.wiki.gg/wiki/Index_of_car_models.
 
-> [!WARNING]
-> The project is in development.
+It is based on Zi's [TEREP2_DAT_car_model_format](https://github.com/Zi9/Deformerz/blob/master/docs/TEREP2_DAT_car_model_format.md) and Harrison's [terep2vb](https://github.com/harrison3000/terep2vb).
+
+The project contains AI generated code.
 
 ## Local usage
 

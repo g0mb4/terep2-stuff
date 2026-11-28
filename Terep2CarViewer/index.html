@@ -160,6 +160,9 @@
         palFile = "cars/palette/ORIGINAL.PCX";
     } else {
         datFile = urlParams.get('datFile');
+        if (!datFile) {
+            datFile = "cars/models/CAR1.DAT";
+        }
         pcxFile = urlParams.get('pcxFile');
         if (!pcxFile) {
             pcxFile = "cars/skins/TEXTURES.PCX";

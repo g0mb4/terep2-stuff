@@ -21,12 +21,18 @@ const cbShowBodyCol = document.getElementById('show-body-col');
 const SKIN_WIDTH = 256;
 const SKIN_HEIGHT = 200;
 const MODEL_SCALE = 256.0;
-const PHYS_LINK_SCALE = 16384.0;
+const PHYS_POSITION_SCALE = 0x1000000;
+// Calibrated for the viewer's flat ground; the game default is 0x1800.
+const PHYS_GRAVITY = 0x1000;
 const UINT16_MAX = 0xFFFF;
 
 let model_points = [];
 let model_links = [];
 let model_render_cmds = [];
+let model_drive = 0;
+let model_steer = 0;
+let model_steer_used = 0;
+let model_wheel_speeds = [];
 
 let carBody = null;
 let bodyTexture = null;
@@ -225,13 +231,125 @@ function getVec4FromPalette(colorIdx) {
     return new THREE.Vector4(R, G, B, A);
 }
 
+function getColorFromPalette(colorIdx) {
+    return new THREE.Color(
+        globalPalette[colorIdx * 3] / 255.0,
+        globalPalette[colorIdx * 3 + 1] / 255.0,
+        globalPalette[colorIdx * 3 + 2] / 255.0
+    );
+}
+
 // based on: https://github.com/Zi9/Deformerz/blob/master/docs/TEREP2_DAT_car_model_format.md
+function decodeModelCommands(view, modelOffset, fileSize) {
+    const read8 = (offset) => modelOffset + offset < fileSize ? view.getUint8(modelOffset + offset) : 0;
+    const read16 = (offset) => read8(offset) | (read8(offset + 1) << 8);
+    const readS16 = (offset) => (read16(offset) << 16) >> 16;
+    const instructions = new Map();
+    const pending = [0];
+
+    while (pending.length > 0) {
+        const pc = pending.pop();
+        if (instructions.has(pc) || pc >= 0x10000) {
+            continue;
+        }
+
+        const rawOpcode = read8(pc) & 0x1f;
+        const opcode = rawOpcode <= 10 || (rawOpcode >= 16 && rawOpcode <= 20) ? rawOpcode : 0;
+        const next = [];
+        let length = 1;
+        let data = null;
+
+        if (opcode === 1) {
+            length = 5;
+        } else if (opcode === 2 || opcode === 3) {
+            length = 7;
+        } else if (opcode === 4) {
+            const count = read8(pc + 1);
+            const polygons = [];
+            for (let i = 0; i <= count; i++) {
+                polygons.push(read16(pc + 2 + i * 2));
+            }
+            const colorOffset = pc + 2 + (count + 1) * 2;
+            data = {count, polygons, color1: read8(colorOffset), color2: read8(colorOffset + 1)};
+            length = 2 + (count + 1) * 2 + 2;
+        } else if (opcode === 5) {
+            length = 1;
+        } else if (opcode === 6) {
+            length = 2 + (read8(pc + 1) + 1) * 4;
+        } else if (opcode === 7) {
+            length = 4 + (read8(pc + 1) + 1) * 4;
+        } else if (opcode === 8) {
+            const count = read8(pc + 1);
+            const polygons = [];
+            for (let i = 0; i <= count; i++) {
+                const offset = pc + 2 + i * 6;
+                polygons.push({
+                    pointRef: read16(offset),
+                    u: read16(offset + 2) / 0xffff,
+                    v: read16(offset + 4) * (256 / 200) / 0xffff
+                });
+            }
+            data = {count, polygons};
+            length = 2 + (count + 1) * 6;
+        } else if (opcode === 9) {
+            length = 21;
+        } else if (opcode === 10) {
+            const pointRef = read16(pc + 1);
+            const axlePoint = read16(pc + 3);
+            const unknown2 = read16(pc + 5);
+            const wheelSprites = [];
+            for (let i = 0; i < 9; i++) {
+                const offset = pc + 7 + i * 20;
+                const sprite_uv = [];
+                for (let j = 0; j < 4; j++) {
+                    const uvOffset = offset + 4 + j * 4;
+                    sprite_uv.push({
+                        u: read16(uvOffset) / 0xffff,
+                        v: read16(uvOffset + 2) * (256 / 200) / 0xffff
+                    });
+                }
+                wheelSprites.push({
+                    sprite_height: readS16(offset),
+                    sprite_width: readS16(offset + 2),
+                    sprite_uv
+                });
+            }
+            data = {wheelIndex: pointRef >> 1, isGroundPoint: (pointRef & 1) !== 0, axlePoint, unknown2, wheelSprites};
+            length = 1 + 0xba;
+        } else if (opcode === 16) {
+            next.push((pc + 1 + read16(pc + 1)) & 0xffff);
+            next.push((pc + 1 + read16(pc + 3)) & 0xffff);
+            length = 5;
+        } else if (opcode >= 17 && opcode <= 20) {
+            next.push((pc + 3 + read16(pc + 1)) & 0xffff);
+            length = 3;
+        }
+
+        const fallsThrough = opcode !== 0 && opcode !== 17;
+        if (fallsThrough) {
+            next.push(pc + length);
+        }
+
+        instructions.set(pc, {opcode, length, data});
+        pending.push(...next);
+    }
+
+    return Array.from(instructions.entries())
+        .sort((a, b) => a[0] - b[0])
+        .filter(([, instruction]) => instruction.data !== null)
+        .map(([, instruction]) => ({type: instruction.opcode, data: instruction.data}));
+}
+
 function parseDat(arrayBuffer) {
     const view = new DataView(arrayBuffer);
     let offset = 0;
     model_points = [];
     model_links = [];
     model_render_cmds = [];
+    model_drive = view.getUint16(8, true);
+    model_steer = view.getInt16(0x0a, true);
+    model_steer_used = view.getInt16(0x16, true);
+    model_wheel_speeds = Array.from({length: 4}, (_, i) => view.getInt32(0x42 + i * 4, true));
 
     const header = {
         chunk1_start: view.getUint16(offset, true),
@@ -249,14 +367,20 @@ function parseDat(arrayBuffer) {
     const POINT1_SIZE = 28;
 
     for (let i = 0; i < num_model_points; i++) {
-        const x = view.getInt16(p1Offset + 2, true) / MODEL_SCALE;
-        const z = view.getInt16(p1Offset + 6, true) / MODEL_SCALE;
-        const y = view.getInt16(p1Offset + 10, true) / MODEL_SCALE;
+        const xVelocity = view.getInt32(p1Offset + 12, true) / PHYS_POSITION_SCALE;
+        const yVelocity = view.getInt32(p1Offset + 20, true) / PHYS_POSITION_SCALE;
+        const zVelocity = view.getInt32(p1Offset + 16, true) / PHYS_POSITION_SCALE;
+        const x = view.getInt32(p1Offset, true) / PHYS_POSITION_SCALE;
+        const z = view.getInt32(p1Offset + 4, true) / PHYS_POSITION_SCALE;
+        const y = view.getInt32(p1Offset + 8, true) / PHYS_POSITION_SCALE;
         const size = view.getUint16(p1Offset + 24, true);
 
         const p1 = {
             p: new THREE.Vector3(x, y, z),
+            vel: new THREE.Vector3(xVelocity, yVelocity, zVelocity),
             size: size > 0 ? size / MODEL_SCALE : 0,
+            radiusUnits: view.getInt16(p1Offset + 24, true),
+            radius: view.getInt16(p1Offset + 24, true) / MODEL_SCALE,
             type: view.getUint16(p1Offset + 26, true)
         };
 
@@ -274,97 +398,251 @@ function parseDat(arrayBuffer) {
         model_links.push({
             pointA: view.getUint16(p2Offset, true),
             pointB: view.getUint16(p2Offset + 2, true),
-            lenght1: view.getUint16(p2Offset + 4, true) / PHYS_LINK_SCALE,
-            lenght2: view.getUint16(p2Offset + 6, true) / PHYS_LINK_SCALE,
+            restLength: view.getInt16(p2Offset + 4, true),
+            lastLength: view.getInt16(p2Offset + 6, true),
             type: view.getUint16(p2Offset + 8, true),
-            minLength: view.getUint16(p2Offset + 10, true) / PHYS_LINK_SCALE,
-            maxLength: view.getUint16(p2Offset + 12, true) / PHYS_LINK_SCALE
+            springType: view.getUint8(p2Offset + 8),
+            softness: view.getUint8(p2Offset + 9),
+            minLength: view.getUint16(p2Offset + 10, true),
+            maxLength: view.getUint16(p2Offset + 12, true)
         });
         p2Offset += POINT2_SIZE;
     }
 
-    let p3Offset = header.chunk3_start;
     const fileSize = arrayBuffer.byteLength;
+    model_render_cmds = decodeModelCommands(view, header.chunk3_start, fileSize);
+}
 
-    while (p3Offset < fileSize) {
-        const type = view.getUint8(p3Offset);
-        p3Offset += 1;
+function fixedPoint(value) {
+    return Math.trunc(value * PHYS_POSITION_SCALE);
+}
 
-        let dataPoint = { type, data: null };
+function fromFixedPoint(value) {
+    return value / PHYS_POSITION_SCALE;
+}
 
-        if (type === 0) {
-            // Nothing
-        } else if (type === 1) {
-            const cameraPointIndex = view.getUint16(p3Offset, true);
-            const unknown1 = view.getUint8(p3Offset+2);
-            const unknown2 = view.getUint8(p3Offset+3);
-            p3Offset += 4;
-            dataPoint.data = {cameraPointIndex, unknown1, unknown2};
-        } else if (type === 3) {
-            const data = [];
-            for (let j = 0; j < 6; j++) {
-                data.push(view.getInt16(p3Offset, true));
-                p3Offset += 2;
-            }
-            dataPoint.data = data;
-        } else if (type === 4) {
-            const count = view.getUint8(p3Offset);
-            p3Offset += 1;
-            const polygons = [];
-            for (let j = 0; j < count; j++) {
-                polygons.push(view.getInt16(p3Offset + (2*j), true) / 2);
-            }
-            const color1 = view.getUint8(p3Offset+(2*count+2));
-            const color2 = view.getUint8(p3Offset+(2*count+3));
+function shiftRight(value, bits) {
+    return Math.floor(value / (2 ** bits));
+}
 
-            p3Offset += 2*count+4;
-            dataPoint.data = { count, polygons, color1, color2 };
-        } else if (type === 8) {
-            const count = view.getUint8(p3Offset);
-            p3Offset += 1;
-            const polygons = [];
-            const vScale = 256/200;
-            for (let j = 0; j < count; j++) {
-                const vertex_id = view.getUint16(p3Offset + (2*j*3), true) / 2;
-                const u = view.getUint16(p3Offset + (2*j*3)+2, true) / 65535.0;
-                const v = view.getUint16(p3Offset + (2*j*3)+4, true)*vScale / 65535.0;
-                polygons.push({vertex_id, u, v});
-            }
+function toInt16(value) {
+    return ((value + 0x8000) & 0xFFFF) - 0x8000;
+}
 
-            p3Offset += (count + 1) * 3 * 2;
-            dataPoint.data = { count, polygons };
-        } else if (type === 10) {
-            const wheelIndex = view.getUint16(p3Offset, true) / 2;
-            p3Offset += 2;
-            const axlePoint = view.getUint16(p3Offset, true);
-            p3Offset += 2;
-            const unknown2 = view.getUint16(p3Offset, true);
-            p3Offset += 2;
+function mulQ31(a, b) {
+    return shiftRight(a * b, 31);
+}
 
-            let wheelSprites = [];
-            for (let j = 0; j < 9; ++j) {
-                let sprite_height = view.getInt16(p3Offset, true);
-                p3Offset += 2;
-                let sprite_width = view.getInt16(p3Offset, true);
-                p3Offset += 2;
-                let sprite_uv = [];
-                for (let k = 0; k < 4; ++k) {
-                    const vScale = 256/200;
-                    let u = view.getUint16(p3Offset, true) / 65535.0;
-                    p3Offset += 2;
-                    let v = view.getUint16(p3Offset, true)*vScale / 65535.0;
-                    p3Offset += 2;
-                    sprite_uv.push({u, v});
-                }
-                wheelSprites.push({sprite_height, sprite_width, sprite_uv});
-            }
-            dataPoint.data = {wheelIndex, axlePoint, unknown2, wheelSprites};
-        } else {
-            console.warn(`Unknown DataPoint3 type: ${type}`);
-            break;
+function mulHigh32(a, b) {
+    return shiftRight(a * b, 32);
+}
+
+function getWheelDirection(index) {
+    if (model_points.length < 8) {
+        return new THREE.Vector3(0, 0, 1);
+    }
+
+    const a = model_points[7].p.clone().sub(model_points[6].p);
+    const b = model_points[4].p.clone().sub(model_points[6].p)
+        .add(model_points[5].p.clone().sub(model_points[7].p));
+    const axisX = new THREE.Vector3(a.x, a.z, a.y).normalize();
+    const axisY = new THREE.Vector3(b.x, b.z, b.y).normalize();
+    if (index >= 2 || model_steer === 0) {
+        return axisY;
+    }
+
+    const angle = model_steer * (2 * Math.PI / 0x10000);
+    return axisY.multiplyScalar(Math.cos(angle)).sub(axisX.multiplyScalar(Math.sin(angle)));
+}
+
+function setWheelSpeed(index, groundSpeed) {
+    const driven = index < 2 ? model_drive !== 0 : (model_drive & 1) !== 0;
+    const speed = model_wheel_speeds[index];
+    model_wheel_speeds[index] = driven
+        ? shiftRight(speed - groundSpeed, 2) + groundSpeed
+        : groundSpeed;
+}
+
+function physicsTick() {
+    model_wheel_speeds = model_wheel_speeds.map((speed) => speed - shiftRight(speed, 7));
+
+    for (const link of model_links) {
+        const a = model_points[link.pointA];
+        const b = model_points[link.pointB];
+        if (!a || !b) {
+            continue;
         }
 
-        model_render_cmds.push(dataPoint);
+        const px = fixedPoint(a.p.x) - fixedPoint(b.p.x);
+        const py = fixedPoint(a.p.y) - fixedPoint(b.p.y);
+        const pz = fixedPoint(a.p.z) - fixedPoint(b.p.z);
+        const dx = px + fixedPoint(a.vel.x) - fixedPoint(b.vel.x);
+        const dy = py + fixedPoint(a.vel.y) - fixedPoint(b.vel.y);
+        const dz = pz + fixedPoint(a.vel.z) - fixedPoint(b.vel.z);
+        const squaredLength = dx * dx + dy * dy + dz * dz;
+        const length = Math.floor(Math.sqrt(Math.floor(squaredLength / 0x100000)));
+        let force = 0;
+        let springType = link.springType;
+
+        if (link.restLength < 0) {
+            link.restLength = link.lastLength = toInt16(length);
+            continue;
+        }
+
+        if (springType === 1) {
+            force = link.restLength - length;
+            const signedForce = toInt16(force);
+            if (force === 0) {
+                continue;
+            }
+            if (signedForce > 0x800) {
+                force = shiftRight(force, 4);
+                link.restLength = toInt16(link.restLength - force);
+                link.lastLength = link.restLength;
+            } else if (signedForce < -0x1000) {
+                link.springType |= 0x80;
+                continue;
+            }
+        } else if (length > link.maxLength || length < link.minLength) {
+            const limit = length > link.maxLength ? link.maxLength : link.minLength;
+            force = shiftRight(limit - length, 1);
+            link.lastLength = toInt16(length);
+        } else if (springType === 0) {
+            continue;
+        } else {
+            force = Math.trunc((link.restLength - length) / (springType >> 1))
+                + shiftRight((link.lastLength & 0xFFFF) - length, 1);
+            link.lastLength = toInt16(length);
+        }
+
+        if (length === 0) {
+            continue;
+        }
+
+        const forceX = Math.trunc(px * force / length);
+        const forceY = Math.trunc(py * force / length);
+        const forceZ = Math.trunc(pz * force / length);
+        const softness = (link.softness + 1) & 31;
+        const partX = shiftRight(forceX, softness);
+        const partY = shiftRight(forceY, softness);
+        const partZ = shiftRight(forceZ, softness);
+        a.vel.set(
+            fromFixedPoint(fixedPoint(a.vel.x) + partX),
+            fromFixedPoint(fixedPoint(a.vel.y) + partY),
+            fromFixedPoint(fixedPoint(a.vel.z) + partZ)
+        );
+        b.vel.set(
+            fromFixedPoint(fixedPoint(b.vel.x) - (forceX - partX)),
+            fromFixedPoint(fixedPoint(b.vel.y) - (forceY - partY)),
+            fromFixedPoint(fixedPoint(b.vel.z) - (forceZ - partZ))
+        );
+    }
+
+    for (let pointIndex = 0; pointIndex < model_points.length; pointIndex++) {
+        const point = model_points[pointIndex];
+        const p = [
+            fixedPoint(point.p.x),
+            fixedPoint(point.p.y),
+            fixedPoint(point.p.z)
+        ];
+        const vel = [
+            fixedPoint(point.vel.x),
+            fixedPoint(point.vel.y) - PHYS_GRAVITY,
+            fixedPoint(point.vel.z)
+        ];
+
+        if (shiftRight(p[1], 16) <= point.radiusUnits) {
+            for (let axis = 0; axis < 3; axis++) {
+                vel[axis] -= shiftRight(vel[axis], 12);
+            }
+
+            const normal = 0x7FFF0000;
+            const normalVelocity = mulQ31(mulQ31(vel[1], normal), normal);
+            if (normalVelocity < 0) {
+                const bounce = normalVelocity + shiftRight(normalVelocity, 2);
+                const normalImpulse = mulHigh32(mulQ31(bounce, normal), normal);
+                vel[1] -= normalImpulse;
+                p[1] -= normalImpulse * 2;
+
+                const slideX = mulQ31(vel[0], normal);
+                const slideZ = mulQ31(vel[2], normal);
+                let frictionX = slideX;
+                let frictionZ = slideZ;
+                const slideTotal = Math.abs(slideX) + Math.abs(slideZ);
+                const frictionLimit = Math.trunc(Math.min(-normalVelocity, 0x30000) / 16);
+                if (frictionLimit <= shiftRight(slideTotal, 6)) {
+                    frictionX = Math.trunc(frictionX / 8);
+                    frictionZ = Math.trunc(frictionZ / 8);
+                }
+
+                if (point.type !== 0 && point.type !== UINT16_MAX && pointIndex < 4) {
+                    const direction = getWheelDirection(pointIndex);
+                    const groundLength = Math.hypot(direction.x, direction.y);
+                    const slipSin = groundLength > 0
+                        ? Math.trunc(-direction.x / groundLength * 0x7FFFFFFF)
+                        : 0;
+                    const slipCos = groundLength > 0
+                        ? Math.trunc(direction.y / groundLength * 0x7FFFFFFF)
+                        : 0x7FFFFFFF;
+                    let wheelSpeed = -model_wheel_speeds[pointIndex];
+                    const wheelSpeedTwice = wheelSpeed * 2;
+                    frictionX += mulHigh32(wheelSpeedTwice, slipSin);
+                    frictionZ -= mulHigh32(wheelSpeedTwice, slipCos);
+
+                    const along = mulHigh32(frictionX, slipSin) - mulHigh32(frictionZ, slipCos);
+                    wheelSpeed -= along;
+                    frictionX += mulHigh32(along, slipSin);
+                    frictionZ -= mulHigh32(along, slipCos);
+                    setWheelSpeed(pointIndex, -wheelSpeed);
+                }
+
+                const frictionImpulseX = mulHigh32(frictionX, normal);
+                const frictionImpulseZ = mulHigh32(frictionZ, normal);
+                vel[0] -= frictionImpulseX;
+                vel[2] -= frictionImpulseZ;
+                p[0] -= frictionImpulseX;
+                p[2] -= frictionImpulseZ;
+            }
+        }
+
+        p[0] += vel[0];
+        p[1] += vel[1];
+        p[2] += vel[2];
+        point.p.set(fromFixedPoint(p[0]), fromFixedPoint(p[1]), fromFixedPoint(p[2]));
+        point.vel.set(fromFixedPoint(vel[0]), fromFixedPoint(vel[1]), fromFixedPoint(vel[2]));
+    }
+}
+
+function settleModel() {
+    model_points.forEach((point) => {
+        point.p.y += 100 / MODEL_SCALE;
+    });
+
+    const supportTolerance = 0.01;
+    const stableTicksRequired = 30;
+    const maxTicks = 4000;
+    const wheelHeightHistory = [];
+    for (let tick = 0; tick < maxTicks; tick++) {
+        physicsTick();
+        wheelHeightHistory.push(model_points.slice(0, 4).map((point) => point.p.y));
+        if (wheelHeightHistory.length > stableTicksRequired) {
+            wheelHeightHistory.shift();
+        }
+
+        if (wheelHeightHistory.length === stableTicksRequired &&
+            model_points.slice(0, 4).every((point, wheelIndex) => {
+                const heights = wheelHeightHistory.map((sample) => sample[wheelIndex]);
+                const meanHeight = heights.reduce((sum, height) => sum + height, 0) / heights.length;
+                return Math.abs(meanHeight - point.radius) < supportTolerance &&
+                    Math.max(...heights) - Math.min(...heights) < supportTolerance * 2;
+            })) {
+            break;
+        }
+    }
+
+    const lowestWheelBottom = Math.min(...model_points.slice(0, 4).map((point) => point.p.y - point.radius));
+    for (const point of model_points) {
+        point.p.y -= lowestWheelBottom;
     }
 }
 
@@ -387,13 +665,72 @@ function createTextSprite(text, color) {
     return sprite;
 }
 
-function createTexturedSurface(vertices, uvs, indices, texture) {
+function createPolygonGeometry(points, uvs = null) {
+    let polygonPoints = points.slice();
+    let textureCoordinates = uvs;
+    if (polygonPoints.length > 3 &&
+        polygonPoints[0].distanceToSquared(polygonPoints[polygonPoints.length - 1]) < 1e-12 &&
+        (!textureCoordinates ||
+            (textureCoordinates[0] === textureCoordinates[textureCoordinates.length - 2] &&
+             textureCoordinates[1] === textureCoordinates[textureCoordinates.length - 1]))) {
+        polygonPoints = polygonPoints.slice(0, -1);
+        if (textureCoordinates) {
+            textureCoordinates = textureCoordinates.slice(0, -2);
+        }
+    }
+
+    const vertices = new Float32Array(polygonPoints.length * 3);
+    polygonPoints.forEach((point, index) => {
+        vertices.set(point.toArray(), index * 3);
+    });
+
+    const normal = new THREE.Vector3();
+    for (let index = 0; index < polygonPoints.length; index++) {
+        const current = polygonPoints[index];
+        const next = polygonPoints[(index + 1) % polygonPoints.length];
+        normal.x += (current.y - next.y) * (current.z + next.z);
+        normal.y += (current.z - next.z) * (current.x + next.x);
+        normal.z += (current.x - next.x) * (current.y + next.y);
+    }
+
+    const tangent = polygonPoints[1].clone().sub(polygonPoints[0]);
+    if (normal.lengthSq() > 1e-12 && tangent.lengthSq() > 1e-12) {
+        normal.normalize();
+        tangent.normalize();
+        const bitangent = normal.clone().cross(tangent).normalize();
+        const contour = polygonPoints.map((point) => {
+            const relative = point.clone().sub(polygonPoints[0]);
+            return new THREE.Vector2(relative.dot(tangent), relative.dot(bitangent));
+        });
+        const faces = THREE.ShapeUtils.triangulateShape(contour, []);
+        const indices = faces.flatMap(([a, b, c]) => [c, b, a]);
+
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', new THREE.BufferAttribute(vertices, 3));
+        if (textureCoordinates) {
+            geometry.setAttribute('uv', new THREE.BufferAttribute(textureCoordinates, 2));
+        }
+        geometry.setIndex(indices);
+        geometry.computeVertexNormals();
+        return geometry;
+    }
+
+    const indices = [];
+    for (let index = 1; index < polygonPoints.length - 1; index++) {
+        indices.push(index + 1, index, 0);
+    }
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.BufferAttribute(vertices, 3));
-    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    if (textureCoordinates) {
+        geometry.setAttribute('uv', new THREE.BufferAttribute(textureCoordinates, 2));
+    }
     geometry.setIndex(indices);
     geometry.computeVertexNormals();
+    return geometry;
+}
 
+function createTexturedSurface(points, uvs, texture) {
+    const geometry = createPolygonGeometry(points, uvs);
     const material = new THREE.MeshBasicMaterial({
         map: texture,
         side: THREE.FrontSide,
@@ -412,13 +749,32 @@ function getWheelAxleEnd(wheel) {
             return axleEnd.clone();
         }
     } else if (wheel.axlePoint === pointCount * 2 && model_points.length > 1) {
-        return model_points[1].p.clone();
+        return model_points[0].p.clone().add(getSteeredFrontAxle());
     } else if (wheel.axlePoint === pointCount * 2 + 1 && model_points.length > 1) {
-        return model_points[0].p.clone();
+        return model_points[1].p.clone().sub(getSteeredFrontAxle());
     }
 
     const center = model_points[wheel.wheelIndex].p;
     return center.clone().add(new THREE.Vector3(center.x < 0 ? -1 : 1, 0, 0));
+}
+
+function getSteeredFrontAxle() {
+    const axisX = model_points[7].p.clone().sub(model_points[6].p).normalize();
+    const axisY = model_points[4].p.clone().sub(model_points[6].p)
+        .add(model_points[5].p.clone().sub(model_points[7].p))
+        .normalize();
+    const angle = model_steer_used * (2 * Math.PI / 0x10000);
+    return axisX.multiplyScalar(Math.cos(angle))
+        .add(axisY.multiplyScalar(Math.sin(angle)))
+        .multiplyScalar(0x80 / MODEL_SCALE);
+}
+
+function getModelPointPosition(pointRef) {
+    if (pointRef & 1) {
+        // Odd references are ground projections; this viewer omits shadows.
+        return null;
+    }
+    return model_points[pointRef >> 1]?.p ?? null;
 }
 
 function createWheelMesh(wheel) {
@@ -648,8 +1004,12 @@ export function createCarMesh() {
             }
 
             const polygons = model_render_cmds[i].data.polygons;
+            const points = polygons.map(getModelPointPosition);
+            if (points.some((point) => point === null)) {
+                continue;
+            }
 
-            if (polygons.length < 3 || polygons.length > 5) {
+            if (polygons.length < 3) {
                 continue;
             }
 
@@ -657,78 +1017,35 @@ export function createCarMesh() {
                 continue;
             }
 
-            const color1 = getVec4FromPalette(model_render_cmds[i].data.color1);
-            const color2 = getVec4FromPalette(model_render_cmds[i].data.color2);
+            const color1Idx = model_render_cmds[i].data.color1;
+            const color2Idx = model_render_cmds[i].data.color2;
+            const color1 = getColorFromPalette(color1Idx);
+            const color2 = getColorFromPalette(color2Idx);
+            const colorWord = color1Idx | (color2Idx << 8);
+            const isShaded = colorWord >= 0xf0f0;
+            const opacity = isShaded ? (((colorWord >> 8) - 0xf0 + 1) / 16) : 1.0;
 
-            let geometry = null;
-            if (polygons.length == 3) {
-                const v0 = model_points[polygons[0]].p;
-                const v1 = model_points[polygons[1]].p;
-                const v2 = model_points[polygons[2]].p;
+            const geometry = createPolygonGeometry(points);
 
-                const vertices = new Float32Array([
-                    v2.x , v2.y, v2.z,
-                    v1.x , v1.y, v1.z,
-                    v0.x , v0.y, v0.z,
-                ]);
-
-                geometry = new THREE.BufferGeometry();
-                geometry.setAttribute('position', new THREE.BufferAttribute(vertices, 3));
-                geometry.computeVertexNormals();
-            }
-
-            if (polygons.length == 4) {
-                const v0 = model_points[polygons[0]].p;
-                const v1 = model_points[polygons[1]].p;
-                const v2 = model_points[polygons[2]].p;
-                const v3 = model_points[polygons[3]].p;
-
-                const vertices = new Float32Array([
-                    v2.x , v2.y, v2.z,
-                    v1.x , v1.y, v1.z,
-                    v0.x , v0.y, v0.z,
-
-                    v0.x , v0.y, v0.z,
-                    v3.x , v3.y, v3.z,
-                    v2.x , v2.y, v2.z,
-                ]);
-
-                geometry = new THREE.BufferGeometry();
-                geometry.setAttribute('position', new THREE.BufferAttribute(vertices, 3));
-                geometry.computeVertexNormals();
-            }
-
-            if (polygons.length == 5) {
-                const v0 = model_points[polygons[0]].p;
-                const v1 = model_points[polygons[1]].p;
-                const v2 = model_points[polygons[2]].p;
-                const v3 = model_points[polygons[3]].p;
-                const v4 = model_points[polygons[4]].p;
-
-                const vertices = new Float32Array([
-                    v2.x , v2.y, v2.z,
-                    v1.x , v1.y, v1.z,
-                    v0.x , v0.y, v0.z,
-
-                    v0.x , v0.y, v0.z,
-                    v4.x , v4.y, v4.z,
-                    v2.x , v2.y, v2.z,
-
-                    v4.x , v4.y, v4.z,
-                    v3.x , v3.y, v3.z,
-                    v2.x , v2.y, v2.z,
-                ]);
-
-                geometry = new THREE.BufferGeometry();
-                geometry.setAttribute('position', new THREE.BufferAttribute(vertices, 3));
-                geometry.computeVertexNormals();
-            }
-
-            // TODO: checkerboard pattern using color1 and color2
             const material = new THREE.MeshBasicMaterial({
-                color: new THREE.Color(color1.x, color1.y, color1.z),
-                opacity: color1.w,
-                transparent: true
+                color: isShaded ? 0x000000 : color1,
+                opacity,
+                transparent: isShaded,
+                depthWrite: !isShaded,
+                onBeforeCompile: (shader) => {
+                    if (isShaded) {
+                        return;
+                    }
+                    shader.uniforms.flatColor2 = {value: color2};
+                    shader.fragmentShader = shader.fragmentShader.replace(
+                        '#include <common>',
+                        '#include <common>\nuniform vec3 flatColor2;'
+                    ).replace(
+                        '#include <color_fragment>',
+                        '#include <color_fragment>\nif (mod(floor(gl_FragCoord.x), 2.0) > 0.5) diffuseColor.rgb = flatColor2;'
+                    );
+                },
+                customProgramCacheKey: () => isShaded ? 'flat-shade-overlay' : 'flat-color-dither'
             });
 
             const mesh = new THREE.Mesh(geometry, material);
@@ -743,115 +1060,21 @@ export function createCarMesh() {
             }
 
             const polygons = model_render_cmds[i].data.polygons;
-
-            if (polygons.length < 3 || polygons.length > 5) {
+            const points = polygons.map((vertex) => getModelPointPosition(vertex.pointRef));
+            if (points.some((point) => point === null)) {
                 continue;
             }
 
-            if (polygons.length == 3) {
-                const v0 = model_points[polygons[0].vertex_id].p;
-                const v1 = model_points[polygons[1].vertex_id].p;
-                const v2 = model_points[polygons[2].vertex_id].p;
-
-                const vertices = new Float32Array([
-                    v2.x , v2.y, v2.z,
-                    v1.x , v1.y, v1.z,
-                    v0.x , v0.y, v0.z,
-                ]);
-
-                const uvs = new Float32Array([
-                    polygons[2].u, polygons[2].v,
-                    polygons[1].u, polygons[1].v,
-                    polygons[0].u, polygons[0].v,
-                ]);
-
-                const indices = [
-                    0, 1, 2
-                ];
-
-                const mesh = createTexturedSurface(vertices, uvs, indices, bodyTexture);
-                carBody.add(mesh);
+            if (polygons.length < 3) {
+                continue;
             }
 
-            if (polygons.length == 4) {
-                const v0 = model_points[polygons[0].vertex_id].p;
-                const v1 = model_points[polygons[1].vertex_id].p;
-                const v2 = model_points[polygons[2].vertex_id].p;
-                const v3 = model_points[polygons[3].vertex_id].p;
-
-                const vertices = new Float32Array([
-                    v2.x , v2.y, v2.z,
-                    v1.x , v1.y, v1.z,
-                    v0.x , v0.y, v0.z,
-
-                    v0.x , v0.y, v0.z,
-                    v3.x , v3.y, v3.z,
-                    v2.x , v2.y, v2.z,
-                ]);
-
-                const uvs = new Float32Array([
-                    polygons[2].u, polygons[2].v,
-                    polygons[1].u, polygons[1].v,
-                    polygons[0].u, polygons[0].v,
-
-                    polygons[0].u, polygons[0].v,
-                    polygons[3].u, polygons[3].v,
-                    polygons[2].u, polygons[2].v,
-                ]);
-
-                const indices = [
-                    0, 1, 2,
-                    3, 4, 5
-                ];
-
-                const mesh = createTexturedSurface(vertices, uvs, indices, bodyTexture);
-                carBody.add(mesh);
-            }
-
-            if (polygons.length == 5) {
-                const v0 = model_points[polygons[0].vertex_id].p;
-                const v1 = model_points[polygons[1].vertex_id].p;
-                const v2 = model_points[polygons[2].vertex_id].p;
-                const v3 = model_points[polygons[3].vertex_id].p;
-                const v4 = model_points[polygons[4].vertex_id].p;
-
-                const vertices = new Float32Array([
-                    v2.x , v2.y, v2.z,
-                    v1.x , v1.y, v1.z,
-                    v0.x , v0.y, v0.z,
-
-                    v0.x , v0.y, v0.z,
-                    v4.x , v4.y, v4.z,
-                    v2.x , v2.y, v2.z,
-
-                    v4.x , v4.y, v4.z,
-                    v3.x , v3.y, v3.z,
-                    v2.x , v2.y, v2.z,
-                ]);
-
-                const uvs = new Float32Array([
-                    polygons[2].u, polygons[2].v,
-                    polygons[1].u, polygons[1].v,
-                    polygons[0].u, polygons[0].v,
-
-                    polygons[0].u, polygons[0].v,
-                    polygons[4].u, polygons[4].v,
-                    polygons[2].u, polygons[2].v,
-
-                    polygons[4].u, polygons[4].v,
-                    polygons[3].u, polygons[3].v,
-                    polygons[2].u, polygons[2].v,
-                ]);
-
-                const indices = [
-                    0, 1, 2,
-                    3, 4, 5,
-                    6, 7, 8
-                ];
-
-                const mesh = createTexturedSurface(vertices, uvs, indices, bodyTexture);
-                carBody.add(mesh);
-            }
+            const uvs = new Float32Array(polygons.length * 2);
+            polygons.forEach((polygon, index) => {
+                uvs.set([polygon.u, polygon.v], index * 2);
+            });
+            const mesh = createTexturedSurface(points, uvs, bodyTexture);
+            carBody.add(mesh);
         }
     }
     
@@ -862,6 +1085,9 @@ export function createCarMesh() {
             }
 
             const wheel = command.data;
+            if (wheel.isGroundPoint) {
+                continue;
+            }
             if (!model_points[wheel.wheelIndex]) {
                 console.warn(`Wheel references missing model point ${wheel.wheelIndex}`);
                 continue;
@@ -892,6 +1118,22 @@ const controls = new TrackballControls(camera, renderer.domElement);
 controls.rotateSpeed = 8;
 controls.zoomSpeed = 8;
 controls.panSpeed = 8;
+
+function centerControlsOnCar() {
+    const points = model_points
+        .filter((point) => point.type !== POINT.CAMERA)
+        .map((point) => point.p);
+    if (points.length === 0) {
+        return;
+    }
+
+    const center = new THREE.Box3().setFromPoints(points).getCenter(new THREE.Vector3());
+    const offset = center.clone().sub(controls.target);
+    controls.target.copy(center);
+    camera.position.add(offset);
+    camera.lookAt(center);
+    controls.update();
+}
 
 function addScene() {
     scene.clear();
@@ -929,6 +1171,8 @@ async function loadCar(datFile, pcxFile, palFile) {
         bodyTexture = parsePCXTexture(pcxBuffer);
 
         parseDat(datBuffer);
+        settleModel();
+        centerControlsOnCar();
         addScene();
 
         statusEl.innerHTML = `DAT: ${datFile}<br>` +
@@ -1014,18 +1258,14 @@ function drawWheelTextures() {
         parentGroup.localToWorld(axleEndWorld.copy(mesh.userData.axleEnd));
         axleStartNdc.copy(axleStartWorld).project(camera);
         axleEndNdc.copy(axleEndWorld).project(camera);
-        const dx = axleEndNdc.x - axleStartNdc.x;
+        const dx = (axleEndNdc.x - axleStartNdc.x) * renderer.domElement.clientWidth;
         // NDC y is up; the source renderer measures screen y down.
-        const dy = axleStartNdc.y - axleEndNdc.y;
+        const dy = (axleStartNdc.y - axleEndNdc.y) * renderer.domElement.clientHeight;
         const angle = Math.atan2(dx, dy);
 
+        // The source wheel quad is screen-aligned, not aimed at the camera ray.
         cameraRight.set(1, 0, 0).applyQuaternion(cameraLocalQuat);
-        cameraRight.addScaledVector(camDir, -cameraRight.dot(camDir)).normalize();
-        if (cameraRight.lengthSq() < 1e-8) {
-            cameraUp.set(0, 1, 0).applyQuaternion(cameraLocalQuat);
-            cameraRight.crossVectors(cameraUp, camDir).normalize();
-        }
-        cameraUp.crossVectors(camDir, cameraRight).normalize();
+        cameraUp.set(0, 1, 0).applyQuaternion(cameraLocalQuat);
 
         xAxis.copy(cameraRight).multiplyScalar(Math.sin(angle))
             .addScaledVector(cameraUp, -Math.cos(angle)).normalize();
